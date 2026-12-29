@@ -3,8 +3,16 @@ console.log("Better Video Speed Controller loaded");
 
 const INITIAL_PLAYBACK_RATE = 1.0;
 const DEFAULT_PLAYBACK_RATE = 2.0;
+const STEP = 0.25;
+const MIN_RATE = 0.25;
+const MAX_RATE = 16;
 
 const isTwitch = location.hostname.endsWith("twitch.tv");
+
+// The rate saved in storage; null until it has loaded
+let savedRate = null;
+// The video we last applied the rate to, so a replaced element gets it too
+let lastVideo = null;
 
 // Speed only makes sense for recorded content. On Twitch that's VODs and
 // clips; live streams can't play ahead of the live edge, and other pages
@@ -18,36 +26,58 @@ const isSupportedPage = () => {
   );
 };
 
-const setVideoSpeed = (rate) => {
-  const videoEl = document.getElementsByTagName("video");
-  if (videoEl.length > 0) {
-    videoEl[0].playbackRate = rate;
-    console.log(`Speed set to ${rate}x`);
-    return true;
+// The page's main player video. Not just the first <video>: YouTube's home
+// and search pages have hover-preview players that come first in the DOM.
+const getVideo = () => {
+  if (isTwitch) {
+    return (
+      document.querySelector('[data-a-target="video-player"] video') ??
+      document.querySelector("video")
+    );
   }
-  return false;
+  return document.querySelector("#movie_player video");
 };
 
-const setNewRateFromOverlay = (step) => {
-  const newRate = document.querySelector("video").playbackRate + step;
-  document.getElementById("bvsc-currentRate").textContent = `${newRate}x`;
-  setVideoSpeed(newRate);
-  chrome.storage.sync.set({ playbackRate: newRate });
+const getContainer = (videoEl) =>
+  videoEl.closest(".html5-video-container") ??
+  // Twitch: attach above the video layer so the player's own overlays
+  // don't cover our controls
+  videoEl.closest('[data-a-target="video-player"]') ??
+  videoEl.parentElement;
+
+const clampRate = (rate) =>
+  Math.min(MAX_RATE, Math.max(MIN_RATE, Math.round(rate * 100) / 100));
+
+const updateLabel = (rate) => {
+  const rateEl = document.getElementById("bvsc-currentRate");
+  if (rateEl) rateEl.textContent = `${rate}x`;
 };
 
-const resetRate = () => {
-  document.getElementById("bvsc-currentRate").textContent =
-    `${INITIAL_PLAYBACK_RATE}x`;
-  setVideoSpeed(INITIAL_PLAYBACK_RATE);
-  chrome.storage.sync.set({ playbackRate: INITIAL_PLAYBACK_RATE });
+const setVideoSpeed = (rate) => {
+  const videoEl = getVideo();
+  if (!videoEl) return false;
+  videoEl.playbackRate = rate;
+  updateLabel(rate);
+  console.log(`Speed set to ${rate}x`);
+  return true;
 };
 
-const injectOverlay = (rate) => {
+const saveRate = (rate) => {
+  setVideoSpeed(rate);
+  chrome.storage.sync.set({ playbackRate: rate });
+};
+
+const applySavedRate = () => {
+  if (savedRate === null || !isSupportedPage()) return;
+  setVideoSpeed(savedRate);
+};
+
+const injectOverlay = (container) => {
   const overlayElement = document.createElement("div");
   overlayElement.id = "bvsc-overlay";
   overlayElement.innerHTML = `
     <button id='bvsc-slower'>-</button>
-    <button id='bvsc-currentRate'>${rate}x</button>
+    <button id='bvsc-currentRate'>${getVideo()?.playbackRate ?? savedRate}x</button>
     <button id='bvsc-faster'>+</button>
   `;
 
@@ -59,109 +89,120 @@ const injectOverlay = (rate) => {
     document.head.appendChild(style);
   }
 
-  const videoEl = document.querySelector("video");
-  const container =
-    videoEl.closest(".html5-video-container") ??
-    // Twitch: attach above the video layer so the player's own overlays
-    // don't cover our controls
-    videoEl.closest('[data-a-target="video-player"]') ??
-    videoEl.parentElement;
-
   container.style.position = "relative";
   container.appendChild(overlayElement);
 
-  document.getElementById("bvsc-slower").addEventListener("click", (e) => {
-    e.stopPropagation();
-    setNewRateFromOverlay(-0.25);
-  });
+  const step = (delta) => {
+    const videoEl = getVideo();
+    if (videoEl) saveRate(clampRate(videoEl.playbackRate + delta));
+  };
 
-  document.getElementById("bvsc-currentRate").addEventListener("click", (e) => {
-    e.stopPropagation();
-    resetRate();
-  });
+  overlayElement
+    .querySelector("#bvsc-slower")
+    .addEventListener("click", (e) => {
+      e.stopPropagation();
+      step(-STEP);
+    });
 
-  document.getElementById("bvsc-faster").addEventListener("click", (e) => {
-    e.stopPropagation();
-    setNewRateFromOverlay(0.25);
-  });
+  overlayElement
+    .querySelector("#bvsc-currentRate")
+    .addEventListener("click", (e) => {
+      e.stopPropagation();
+      saveRate(INITIAL_PLAYBACK_RATE);
+    });
+
+  overlayElement
+    .querySelector("#bvsc-faster")
+    .addEventListener("click", (e) => {
+      e.stopPropagation();
+      step(STEP);
+    });
 
   // Need this as youtube will go fullscreen if you click really fast
-  document.getElementById("bvsc-slower").addEventListener("dblclick", (e) => {
-    e.stopPropagation();
-  });
-
-  document.getElementById("bvsc-faster").addEventListener("dblclick", (e) => {
+  overlayElement.addEventListener("dblclick", (e) => {
     e.stopPropagation();
   });
 };
 
-// Removes the overlay and puts the video back to normal speed, for pages
-// where we shouldn't be controlling playback (e.g. a Twitch live stream
-// reached by navigating away from a VOD).
-const teardown = () => {
-  document.getElementById("bvsc-overlay")?.remove();
-  const videoEl = document.querySelector("video");
-  if (videoEl && videoEl.playbackRate !== INITIAL_PLAYBACK_RATE) {
-    setVideoSpeed(INITIAL_PLAYBACK_RATE);
-  }
-};
+// Makes sure the overlay sits on the current main player. It's cheap when
+// nothing changed, so it can run on every DOM mutation.
+const ensureOverlay = () => {
+  if (savedRate === null) return;
 
-// Sets the speed and injects the overlay. Returns true once a video exists
-// and both have been handled (or the page isn't one we control), false if
-// there's no video to work with yet.
-const setup = (rate) => {
+  let overlay = document.getElementById("bvsc-overlay");
+
   if (!isSupportedPage()) {
-    teardown();
-    return true;
-  }
-  if (!document.querySelector("video")) {
-    return false;
-  }
-  setVideoSpeed(rate);
-  if (!document.getElementById("bvsc-overlay")) {
-    injectOverlay(rate);
-  }
-  return true;
-};
-
-const main = () => {
-  chrome.storage.sync.get("playbackRate", (result) => {
-    const rate = result.playbackRate ?? DEFAULT_PLAYBACK_RATE;
-    if (!setup(rate)) {
-      console.warn("No video yet — watching for it...");
-
-      const observer = new MutationObserver(() => {
-        if (setup(rate)) {
-          observer.disconnect();
-        }
-      });
-
-      observer.observe(document.body, {
-        childList: true, // watch for elements being added/removed
-        subtree: true, // watch all descendants, not just direct children
-      });
+    // e.g. navigated from a Twitch VOD to a live stream: stop controlling it
+    if (overlay) {
+      overlay.remove();
+      if (getVideo()?.playbackRate !== INITIAL_PLAYBACK_RATE) {
+        setVideoSpeed(INITIAL_PLAYBACK_RATE);
+      }
     }
-  });
+    lastVideo = null;
+    return;
+  }
+
+  const videoEl = getVideo();
+  if (!videoEl) return;
+
+  // A new player element (first load, or the site re-rendered it)
+  if (videoEl !== lastVideo) {
+    lastVideo = videoEl;
+    applySavedRate();
+  }
+
+  const container = getContainer(videoEl);
+  if (overlay && !container.contains(overlay)) {
+    // Stuck on an old or preview player
+    overlay.remove();
+    overlay = null;
+  }
+  if (!overlay) {
+    injectOverlay(container);
+  }
 };
 
-main();
+// Both sites are SPAs that add, remove and re-render the player at will, so
+// keep watching for the whole page lifetime. Batched to once per frame.
+let ensureScheduled = false;
+const observer = new MutationObserver(() => {
+  if (ensureScheduled) return;
+  ensureScheduled = true;
+  requestAnimationFrame(() => {
+    ensureScheduled = false;
+    ensureOverlay();
+  });
+});
+observer.observe(document.documentElement, { childList: true, subtree: true });
 
-document.addEventListener("yt-navigate-finish", main);
+chrome.storage.sync.get("playbackRate", (result) => {
+  savedRate = clampRate(
+    parseFloat(result.playbackRate ?? DEFAULT_PLAYBACK_RATE),
+  );
+  ensureOverlay();
+  applySavedRate();
+});
 
-// Twitch is also a SPA but has no navigation event, and it often reuses the
-// same <video> element between pages. Media events don't bubble, so listen in
-// the capture phase to catch every new video source being loaded.
-if (isTwitch) {
-  document.addEventListener("loadedmetadata", main, true);
-}
+// YouTube navigation between videos
+document.addEventListener("yt-navigate-finish", applySavedRate);
+
+// Both sites reuse the same <video> element for new videos, and may reset its
+// speed when they do. Media events don't bubble, so listen in the capture
+// phase to catch every new video source being loaded.
+document.addEventListener(
+  "loadedmetadata",
+  (e) => {
+    if (e.target === getVideo()) applySavedRate();
+  },
+  true,
+);
 
 // Applies changes made from the popup (or the overlay in another tab)
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area !== "sync" || !changes.playbackRate || !isSupportedPage()) return;
+  if (area !== "sync" || !changes.playbackRate) return;
   const rate = parseFloat(changes.playbackRate.newValue);
   if (Number.isNaN(rate)) return;
-  console.log(`Changing speed of videos to ${rate}`);
-  setVideoSpeed(rate);
-  const rateEl = document.getElementById("bvsc-currentRate");
-  if (rateEl) rateEl.textContent = `${rate}x`;
+  savedRate = clampRate(rate);
+  applySavedRate();
 });

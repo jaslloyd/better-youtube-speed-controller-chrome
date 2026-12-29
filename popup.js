@@ -2,20 +2,9 @@ console.log("Popup opened");
 
 const DEFAULT_PLAYBACK_RATE = 2.0;
 
+// Content scripts pick this up via chrome.storage.onChanged
 const saveRate = (rate) => {
-  chrome.storage.sync.set({ playbackRate: rate });
-  chrome.runtime.sendMessage(
-    {
-      type: "SET_SPEED",
-      rate: parseFloat(rate),
-    },
-    (response) => {
-      if (chrome.runtime.lastError) {
-        // No content script on this tab, ignore
-        console.warn(chrome.runtime.lastError.message);
-      }
-    },
-  );
+  chrome.storage.sync.set({ playbackRate: parseFloat(rate) });
 };
 
 const updateDisplay = (rate) => {

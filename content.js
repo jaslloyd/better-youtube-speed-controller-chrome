@@ -1,8 +1,22 @@
-// This runs inside the YouTube page
+// This runs inside YouTube and Twitch pages
 console.log("Better Video Speed Controller loaded");
 
 const INITIAL_PLAYBACK_RATE = 1.0;
 const DEFAULT_PLAYBACK_RATE = 2.0;
+
+const isTwitch = location.hostname.endsWith("twitch.tv");
+
+// Speed only makes sense for recorded content. On Twitch that's VODs and
+// clips; live streams can't play ahead of the live edge, and other pages
+// (directories, channel previews) have hover-preview videos we should ignore.
+const isSupportedPage = () => {
+  if (!isTwitch) return true;
+  return (
+    location.hostname === "clips.twitch.tv" ||
+    /^\/videos\/\d+/.test(location.pathname) ||
+    /\/clip\//.test(location.pathname)
+  );
+};
 
 const setVideoSpeed = (rate) => {
   const videoEl = document.getElementsByTagName("video");
@@ -47,7 +61,11 @@ const injectOverlay = (rate) => {
 
   const videoEl = document.querySelector("video");
   const container =
-    videoEl.closest(".html5-video-container") ?? videoEl.parentElement;
+    videoEl.closest(".html5-video-container") ??
+    // Twitch: attach above the video layer so the player's own overlays
+    // don't cover our controls
+    videoEl.closest('[data-a-target="video-player"]') ??
+    videoEl.parentElement;
 
   container.style.position = "relative";
   container.appendChild(overlayElement);
@@ -77,9 +95,25 @@ const injectOverlay = (rate) => {
   });
 };
 
+// Removes the overlay and puts the video back to normal speed, for pages
+// where we shouldn't be controlling playback (e.g. a Twitch live stream
+// reached by navigating away from a VOD).
+const teardown = () => {
+  document.getElementById("bvsc-overlay")?.remove();
+  const videoEl = document.querySelector("video");
+  if (videoEl && videoEl.playbackRate !== INITIAL_PLAYBACK_RATE) {
+    setVideoSpeed(INITIAL_PLAYBACK_RATE);
+  }
+};
+
 // Sets the speed and injects the overlay. Returns true once a video exists
-// and both have been handled, false if there's no video to work with yet.
+// and both have been handled (or the page isn't one we control), false if
+// there's no video to work with yet.
 const setup = (rate) => {
+  if (!isSupportedPage()) {
+    teardown();
+    return true;
+  }
   if (!document.querySelector("video")) {
     return false;
   }
@@ -114,11 +148,20 @@ main();
 
 document.addEventListener("yt-navigate-finish", main);
 
-// Handles changing the speed by the user
-chrome.runtime.onMessage.addListener((message) => {
-  const { type, rate } = message;
-  if (type === "SET_SPEED") {
-    console.log(`Changing speed of videos to ${rate}`);
-    setVideoSpeed(rate);
-  }
+// Twitch is also a SPA but has no navigation event, and it often reuses the
+// same <video> element between pages. Media events don't bubble, so listen in
+// the capture phase to catch every new video source being loaded.
+if (isTwitch) {
+  document.addEventListener("loadedmetadata", main, true);
+}
+
+// Applies changes made from the popup (or the overlay in another tab)
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== "sync" || !changes.playbackRate || !isSupportedPage()) return;
+  const rate = parseFloat(changes.playbackRate.newValue);
+  if (Number.isNaN(rate)) return;
+  console.log(`Changing speed of videos to ${rate}`);
+  setVideoSpeed(rate);
+  const rateEl = document.getElementById("bvsc-currentRate");
+  if (rateEl) rateEl.textContent = `${rate}x`;
 });

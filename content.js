@@ -89,7 +89,13 @@ const injectOverlay = (container) => {
     document.head.appendChild(style);
   }
 
-  container.style.position = "relative";
+  // The overlay is absolutely positioned, so the container needs to be a
+  // positioned element. Only change it if it's static: Twitch's player is
+  // already position: absolute with inset 0, and forcing it to relative
+  // collapses it to zero height, hiding the video.
+  if (getComputedStyle(container).position === "static") {
+    container.style.position = "relative";
+  }
   container.appendChild(overlayElement);
 
   const step = (delta) => {

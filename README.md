@@ -25,6 +25,10 @@ _(coming soon)_
 4. Click **Load unpacked** and select the project folder
 5. Navigate to YouTube — the extension will activate automatically
 
+### Testing
+
+`npm install`, then `npm run check -- '<video url>'` loads the extension into Chrome for Testing, plays the video and reports what happened. See [TESTING.md](TESTING.md).
+
 ## How it works
 
 YouTube is a Single Page Application — it doesn't do full page reloads when navigating between videos. This extension handles that in two ways:
